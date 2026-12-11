@@ -7,6 +7,8 @@ matching section here at tag time.
 
 ## [Unreleased]
 
+## [0.69.2] - 2026-12-11
+
 ### Fixed
 
 - A truncated or corrupt image no longer locks the session. `read` and `@image`
