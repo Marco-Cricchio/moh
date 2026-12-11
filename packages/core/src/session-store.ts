@@ -21,7 +21,7 @@ import { declaredId, identitySlug, legacyProjectSlug, resolveProjectIdentity, id
 import { readUserConfigFile, userConfigFile } from "./user-config";
 import { redactValue, noteRedactionResult } from "./redact";
 import type { AgentEvent, Message } from "./types";
-import { CANCELLED_TOOL_OUTPUT, SCHEMA_VERSION } from "./types";
+import { CANCELLED_TOOL_OUTPUT, SCHEMA_VERSION, withdrawImages } from "./types";
 import { renderMentionAttachment } from "./mentions";
 import { isUlid, newUlid } from "./session/ulid";
 import { activePath, branchProjection } from "./session/event-log";
@@ -902,6 +902,12 @@ export function replayMessages(events: ReadonlyArray<AgentEvent>): Message[] {
         // label the block), but none of its partial provider message
         // becomes context for the successful stop or a later resume.
         discardAssistant();
+        break;
+      case "images_dropped":
+        // #1789 (ADR-0085): every image replayed so far — committed messages
+        // and the pending tool results — is withdrawn exactly as the live
+        // loop withdrew it; later images (a re-read file) stay.
+        withdrawImages([...messages, { parts: results }]);
         break;
       case "done":
         flushResults();

@@ -338,6 +338,18 @@ export function classifyStatus(status: number, body: string, message: string, re
   return "invalid_request";
 }
 
+/**
+ * #1789 (ADR-0085): a refusal that blames the request's images — truncated,
+ * corrupt, unprocessable or out of the provider's image limits (e.g.
+ * `[truncated_image] An image's data is incomplete`). Deterministic: the
+ * same history fails every later call, so the loop withdraws the images
+ * instead of ending the turn. Deliberately broad (any `invalid_request`
+ * that names images); the loop acts on it only while images are in context.
+ */
+export function isImageDataRejection(err: ProviderError): boolean {
+  return err.kind === "invalid_request" && /image/i.test(err.message);
+}
+
 const QUOTA_HINTS = [
   "quota", "billing", "credit", "insufficient_quota", "monthly limit", "spending limit", "balance",
   "payment required", "insufficient balance", "usage limit", "recharge", "resource package",

@@ -693,6 +693,21 @@ export function projectTranscript(events: ReadonlyArray<AgentEvent>, options: { 
           lines: event.warnings.map((w) => sanitizeForDisplay(`@${w.path} — ${w.reason}`)),
         });
         break;
+      case "images_dropped":
+        // #1789 (ADR-0085): a visible withdrawal, never a silent one — the
+        // provider refused image data, so the conversation continues
+        // without the images it already holds.
+        blocks.push({
+          key,
+          kind: "info",
+          glyph: "!",
+          type: "images withdrawn",
+          lines: [
+            sanitizeForDisplay(`The provider rejected image data: ${event.message}`),
+            `${event.count} image${event.count === 1 ? "" : "s"} withdrawn from the model's context; the request was retried without ${event.count === 1 ? "it" : "them"}. Files stay on disk — re-read a fixed copy to show it again.`,
+          ],
+        });
+        break;
       case "assistant_delta": {
         const origin = index === 0 ? options.initialAssistantRun : undefined;
         const runKey = origin ? `${origin.startIndex}-assistant_delta` : key;

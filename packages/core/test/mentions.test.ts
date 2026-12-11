@@ -10,7 +10,9 @@ import {
   renderMentionAttachment,
   MENTION_TEXT_CAP,
   imageDimensions,
+  inspectImage,
 } from "../src/mentions";
+import { gifBytes, jpegBytes, pngBytes, webpBytes } from "./helpers.images";
 
 function tmpProject(): string {
   return mkdtempSync(join(tmpdir(), "moh-mentions-"));
@@ -87,11 +89,11 @@ describe("assembleMentions", () => {
   test("binary file attaches base64 with detected mime", async () => {
     const dir = tmpProject();
     try {
-      writeFileSync(join(dir, "img.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+      writeFileSync(join(dir, "img.png"), pngBytes());
       const r = await assembleMentions("@img.png", { cwd: dir });
       // Vision note 4: a png now attaches as a typed image attachment.
       const a = r.attachments[0]!;
-      expect(a.kind === "image" && Buffer.from(a.content, "base64").toString()).toBe(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]).toString());
+      expect(a.kind === "image" && Buffer.from(a.content, "base64").equals(pngBytes())).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -197,13 +199,7 @@ describe("image mentions (vision note 4 / #490)", () => {
   test("png attaches as a typed image with cheap dimensions", async () => {
     const dir = tmpProject();
     try {
-      // 1x1 png header + dimensions (bytes 16..24), rest arbitrary but
-      // null-free so the binary sniff keeps it binary.
-      const png = Buffer.alloc(40);
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
-      png.writeUInt32BE(1, 16);
-      png.writeUInt32BE(2, 20);
-      png[30] = 0x41; // non-null so looksBinary stays true
+      const png = pngBytes(1, 2);
       writeFileSync(join(dir, "pic.png"), png);
       const r = await assembleMentions("look @pic.png", { cwd: dir });
       expect(r.warnings).toEqual([]);
@@ -245,5 +241,51 @@ describe("image mentions (vision note 4 / #490)", () => {
     gif.writeUInt16LE(480, 8);
     expect(imageDimensions(gif, "image/gif")).toEqual({ width: 640, height: 480 });
     expect(imageDimensions(Buffer.alloc(10, 7), "image/png")).toEqual({});
+  });
+});
+
+describe("inspectImage (#1789)", () => {
+  test("complete images report the format from their bytes", () => {
+    expect(inspectImage(pngBytes(3, 4))).toEqual({ mime: "image/png" });
+    expect(inspectImage(jpegBytes(3, 4))).toEqual({ mime: "image/jpeg" });
+    expect(inspectImage(gifBytes())).toEqual({ mime: "image/gif" });
+    expect(inspectImage(gifBytes(16))).toEqual({ mime: "image/gif" }); // zero padding after the trailer
+    expect(inspectImage(webpBytes())).toEqual({ mime: "image/webp" });
+  });
+
+  test("every truncation of each format is refused", () => {
+    for (const [format, bytes] of [["PNG", pngBytes(4, 4)], ["JPEG", jpegBytes(4, 4, 8)], ["GIF", gifBytes()], ["WebP", webpBytes()]] as const) {
+      // Cut anywhere past the signature: the structure no longer closes.
+      for (let cut = 12; cut < bytes.length; cut++) {
+        expect(inspectImage(bytes.subarray(0, cut))).toEqual({ defect: `image data is incomplete or corrupt (${format})` });
+      }
+    }
+  });
+
+  test("a JPEG whose only EOI belongs to an EXIF thumbnail is truncated", () => {
+    const thumb = Buffer.concat([Buffer.from([0xff, 0xe1, 0x00, 0x06]), Buffer.from([0xff, 0xd9, 0x00, 0x00])]);
+    const full = jpegBytes(2, 2, 4);
+    const withThumb = Buffer.concat([full.subarray(0, 2), thumb, full.subarray(2)]);
+    expect(inspectImage(withThumb)).toEqual({ mime: "image/jpeg" });
+    expect(inspectImage(withThumb.subarray(0, -2))).toEqual({ defect: "image data is incomplete or corrupt (JPEG)" });
+  });
+
+  test("bytes that are no supported image are refused", () => {
+    expect(inspectImage(Buffer.from("not an image"))).toEqual({ defect: "file is not a valid PNG, JPEG, WebP or GIF image" });
+    expect(inspectImage(Buffer.alloc(0))).toEqual({ defect: "file is not a valid PNG, JPEG, WebP or GIF image" });
+  });
+
+  test("a truncated @image mention warns and attaches nothing; a misnamed one rides its real type", async () => {
+    const dir = tmpProject();
+    try {
+      writeFileSync(join(dir, "cut.png"), pngBytes(4, 4).subarray(0, 30));
+      writeFileSync(join(dir, "photo.png"), jpegBytes(5, 6));
+      const r = await assembleMentions("look @cut.png and @photo.png", { cwd: dir });
+      expect(r.warnings).toEqual([{ path: "cut.png", reason: "image data is incomplete or corrupt (PNG) — not attached" }]);
+      expect(r.attachments).toHaveLength(1);
+      expect(r.attachments[0]).toMatchObject({ kind: "image", path: "photo.png", mime: "image/jpeg", width: 5, height: 6 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

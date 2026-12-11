@@ -57,6 +57,33 @@ type ToolCallPart = ToolCall & { kind: "tool_call" };
 type ToolResultPart = { kind: "tool_result"; callId: string; ok: boolean; output: string; /** #731: structured failure reason — failures only. */ errorKind?: ToolErrorKind; /** #778: screenshot pixels when image-capable (rides the #490 pipeline). */ image?: { mime: string; base64: string } };
 export type MessagePart = TextPart | ImagePart | MediaPart | ReasoningPart | ToolCallPart | ToolResultPart;
 
+/** #1789: what the model reads where an image was withdrawn from context. */
+export const IMAGE_WITHDRAWN =
+  "[image withdrawn: the provider rejected image data in this conversation (truncated, corrupt or unprocessable), so these pixels are no longer visible]";
+
+/**
+ * #1789 (ADR-0085): replaces, in place, every image in the given parts —
+ * image parts become `IMAGE_WITHDRAWN` text, tool-result pixels are dropped
+ * and the note appended to the output. Returns how many were withdrawn.
+ * The live loop and log replay share it, so both see the same context.
+ */
+export function withdrawImages(messages: readonly { parts: MessagePart[] }[]): number {
+  let count = 0;
+  for (const { parts } of messages) {
+    parts.forEach((part, index) => {
+      if (part.kind === "image") {
+        parts[index] = { kind: "text", text: IMAGE_WITHDRAWN };
+        count += 1;
+      } else if (part.kind === "tool_result" && part.image) {
+        const { image: _withdrawn, ...rest } = part;
+        parts[index] = { ...rest, output: `${part.output} — ${IMAGE_WITHDRAWN}` };
+        count += 1;
+      }
+    });
+  }
+  return count;
+}
+
 /**
  * #731: structured failure reason carried on failed `tool_result` events.
  * Metadata only — classification, never content — so `moh usage tools`
@@ -435,6 +462,17 @@ type AgentEventBase =
    * Absent when the message carried no mentions. */
       attachments?: MentionAttachment[] }
   | { type: "mention_warnings"; warnings: MentionWarning[] }
+  /**
+   * #1789 (ADR-0085): a provider rejected the request over image data
+   * (truncated/corrupt/unprocessable) while the context held images. Every
+   * image part in the provider context — user attachments and tool-result
+   * pixels before this point — is replaced by the `IMAGE_WITHDRAWN` text
+   * and the call is retried once. The log keeps the bytes (principle 2);
+   * replay applies the same withdrawal at this event's position, so resume
+   * and fork never re-send them. `count` is how many images were
+   * withdrawn; `message` is the provider's refusal.
+   */
+  | { type: "images_dropped"; count: number; message: string }
   | { type: "assistant_delta"; text: string }
   | ({ type: "tool_call" } & ToolCall & {
       /** #300: the effective timeout (ms) this call runs under, resolved
