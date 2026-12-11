@@ -11,6 +11,7 @@ import { join } from "node:path";
 // is imported for its helpers only; bun runs the tests it defines too —
 // acceptable: they are the same suite's stable e2e set.
 import { harness, readEvents, sessionFiles } from "./run.e2e.test";
+import { pngBytes } from "../../core/test/helpers.images";
 
 describe("moh run file mentions (e2e)", () => {
   test("@file attaches the content snapshot to the logged user_message", () => {
@@ -55,14 +56,7 @@ describe("moh run file mentions (e2e)", () => {
 });
 
 describe("moh run image mentions (e2e, vision note 4)", () => {
-  function png(): Buffer {
-    const b = Buffer.alloc(40);
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
-    b.writeUInt32BE(10, 16);
-    b.writeUInt32BE(20, 20);
-    b[30] = 0x41;
-    return b;
-  }
+  const png = (): Buffer => pngBytes(10, 20);
 
   test("@image.png attaches the typed image to the logged user_message", () => {
     const { cwd, home, spawn } = harness();

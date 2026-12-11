@@ -1,4 +1,4 @@
-import { IMAGE_MENTION_CAP, IMAGE_MENTION_MIMES, mimeForPath } from "./mentions";
+import { IMAGE_MENTION_CAP, IMAGE_MENTION_MIMES, inspectImage, mimeForPath } from "./mentions";
 import { z } from "zod";
 import type { AskUserAnswer, AskUserQuestion, AskUserSetResult, Tool } from "./types";
 import type { FilesystemScope } from "./permissions";
@@ -647,7 +647,11 @@ const readTool = (ledger: Map<string, ServedRead>): Tool<z.infer<typeof readSche
       if (file.size > IMAGE_MENTION_CAP) throw new Error("image exceeds the 5MB attachment cap and was not attached");
       const bytes = Buffer.from(await file.arrayBuffer());
       if (bytes.length > IMAGE_MENTION_CAP) throw new Error("image exceeds the 5MB attachment cap and was not attached");
-      return { output: `[image: ${args.path}]`, image: { mime, base64: bytes.toString("base64") } };
+      // #1789: a truncated or non-image file never becomes pixels — the
+      // provider would reject every later request that replays it.
+      const inspected = inspectImage(bytes);
+      if ("defect" in inspected) throw new Error(`${inspected.defect} — not attached; skip this file`);
+      return { output: `[image: ${args.path}]`, image: { mime: inspected.mime, base64: bytes.toString("base64") } };
     }
     const text = await file.text();
     const lines = text.split("\n");

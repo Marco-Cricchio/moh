@@ -8,6 +8,7 @@ import { builtinTools, fetchUrlText, requestPinnedUrl, resolveVerifiedUrl, FETCH
 // #304: classification unit-tested directly.
 import { isSuiteLike } from "../src/builtin-tools";
 import type { ToolContext } from "../src/types";
+import { gifBytes, jpegBytes, pngBytes, webpBytes } from "./helpers.images";
 
 const cwd = mkdtempSync(join(tmpdir(), "moh-tools-"));
 const ctx: ToolContext = {
@@ -1113,10 +1114,11 @@ describe("run ledger pruning window (characterization, #1437)", () => {
 });
 
 describe("read images (#1727)", () => {
-  test.each([ ["png", "image/png"], ["JPG", "image/jpeg"], ["webp", "image/webp"], ["gif", "image/gif"] ])("preserves bytes for %s images without text truncation", async (ext, mime) => {
+  const sized = { png: () => pngBytes(1, 1, 100_000), JPG: () => jpegBytes(1, 1, 100_000), webp: () => webpBytes(100_000), gif: () => gifBytes(100_000) };
+  test.each([ ["png", "image/png"], ["JPG", "image/jpeg"], ["webp", "image/webp"], ["gif", "image/gif"] ] as const)("preserves bytes for %s images without text truncation", async (ext, mime) => {
     const dir = mkdtempSync(join(tmpdir(), "moh-read-image-"));
     try {
-      const bytes = Buffer.alloc(100_000, 0x89);
+      const bytes = sized[ext]();
       const path = `picture.${ext}`;
       writeFileSync(join(dir, path), bytes);
       const result = await builtinTools().read.execute({ path }, { ...ctx, cwd: dir });
@@ -1137,13 +1139,27 @@ describe("read images (#1727)", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test("#1789: refuses truncated and non-image files; a misnamed image keeps its real type", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "moh-read-image-"));
+    try {
+      writeFileSync(join(dir, "cut.jpg"), jpegBytes(4, 4, 32).subarray(0, 30));
+      writeFileSync(join(dir, "fake.png"), Buffer.from("image"));
+      writeFileSync(join(dir, "photo.png"), jpegBytes());
+      const read = builtinTools().read;
+      const context = { ...ctx, cwd: dir };
+      await expect(read.execute({ path: "cut.jpg" }, context)).rejects.toThrow("image data is incomplete or corrupt (JPEG) — not attached; skip this file");
+      await expect(read.execute({ path: "fake.png" }, context)).rejects.toThrow("file is not a valid PNG, JPEG, WebP or GIF image");
+      expect(await read.execute({ path: "photo.png" }, context)).toEqual({ output: "[image: photo.png]", image: { mime: "image/jpeg", base64: jpegBytes().toString("base64") } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("rejects an image symlink outside the project", async () => {
     const dir = mkdtempSync(join(tmpdir(), "moh-read-image-"));
     try {
       mkdirSync(join(dir, "project"));
-      writeFileSync(join(dir, "outside.png"), Buffer.from("image"));
+      writeFileSync(join(dir, "outside.png"), pngBytes());
       symlinkSync(join(dir, "outside.png"), join(dir, "project", "link.png"));
-      await expect(builtinTools().read.execute({ path: "link.png" }, { ...ctx, cwd: join(dir, "project") })).rejects.toThrow();
+      await expect(builtinTools().read.execute({ path: "link.png" }, { ...ctx, cwd: join(dir, "project") })).rejects.toThrow("outside");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

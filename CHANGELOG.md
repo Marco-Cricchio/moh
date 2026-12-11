@@ -7,6 +7,15 @@ matching section here at tag time.
 
 ## [Unreleased]
 
+### Fixed
+
+- A truncated or corrupt image no longer locks the session. `read` and `@image`
+  mentions refuse incomplete or non-image files with a visible reason, and a
+  misnamed image is sent with its real type. If a provider still rejects image
+  data, moh shows an "images withdrawn" notice, removes the images from the
+  model's context and retries, so later prompts work again (resumed sessions
+  included). The session log keeps the original bytes (#1789).
+
 ## [0.69.1] - 2026-11-25
 
 ### Changed

@@ -98,7 +98,15 @@ You can also ask moh to analyze images in a folder without mentioning each
 file: it can list the paths with `glob` and open them with `read`. Image reads
 support PNG, JPEG, WebP, and GIF up to 5 MB per file; line ranges do not apply.
 The serving model must support image input, otherwise the tool explains that
-it cannot see the pixels.
+it cannot see the pixels. A truncated, corrupt, or non-image file is refused
+with a visible reason and the analysis moves on to the next file; a misnamed
+image (a JPEG saved as `.png`) is sent with its real type.
+
+If the provider still rejects image data the conversation already holds (for
+example `[truncated_image] An image's data is incomplete`), moh shows an
+"images withdrawn" notice, removes every image from the model's context, and
+retries the request without them, so the session keeps working. The files stay
+on disk and in the session log; read a fixed copy to show it again.
 
 Image paths can be mentioned in the same way. moh passes an image to a model
 only when the selected model is declared able to accept images; otherwise it

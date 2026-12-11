@@ -53,6 +53,20 @@ describe("render-side sanitizer (SEC-08)", () => {
     expect(blocks.find((item) => item.type === "ask")?.lines).toEqual(["Choose now", "↳ you: yes"]);
   });
 
+  test("#1789: an image withdrawal is a visible block in both modes, with the provider's refusal sanitized", () => {
+    for (const mode of ["dev", "vibe"] as const) {
+      const blocks = projectTranscript([{ type: "images_dropped", count: 2, message: "[truncated_image] incomplete\u001b[2K" }], { mode });
+      expect(blocks).toEqual([expect.objectContaining({
+        kind: "info",
+        type: "images withdrawn",
+        lines: [
+          "The provider rejected image data: [truncated_image] incomplete",
+          "2 images withdrawn from the model's context; the request was retried without them. Files stay on disk — re-read a fixed copy to show it again.",
+        ],
+      })]);
+    }
+  });
+
   test("question-set ask_user: one row per question plus its answer; unchosen options omitted (#413); legacy shape still works", () => {
     const set = projectTranscript([
       {
