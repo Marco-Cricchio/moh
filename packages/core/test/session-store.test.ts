@@ -9,6 +9,7 @@ import { legacyProjectSlug, listSessionSummaries, projectSlug, renameSession, se
 import { acknowledgeStrandedData, canonicalRemoteSlug, deleteStrandedData, moveStrandedSessions, readStrandedDataRecord, strandedDataSummary } from "../src/project-identity";
 import { runtimeRulesFromEvents } from "../src/permissions";
 import type { AgentEvent } from "../src/index";
+import { IMAGE_WITHDRAWN } from "../src/types";
 
 function tempHome(): string {
   return mkdtempSync(join(tmpdir(), "moh-store-"));
@@ -698,6 +699,30 @@ describe("session store", () => {
     expect(messages).toEqual([
       { role: "user", parts: [{ kind: "text", text: "run" }] },
       { role: "assistant", parts: [{ kind: "text", text: "resumed" }] },
+    ]);
+  });
+
+  test("replayMessages() withdraws every earlier image at images_dropped, keeps later ones #1789", () => {
+    const events: AgentEvent[] = [
+      { type: "session_start", schemaVersion: 1, promptVersion: "abc123def456abc1" },
+      { type: "user_message", text: "look", attachments: [{ kind: "image", path: "a.png", mime: "image/png", content: "QUFB" }] },
+      { type: "assistant_delta", text: "reading" },
+      { type: "tool_call", callId: "c1", name: "read", args: { path: "b.png" } },
+      { type: "tool_result", callId: "c1", ok: true, output: "[image: b.png]", image: { mime: "image/png", base64: "QkJC" } },
+      { type: "images_dropped", count: 2, message: "[truncated_image] An image's data is incomplete" },
+      { type: "assistant_delta", text: "described" },
+      { type: "done" },
+      { type: "user_message", text: "again", attachments: [{ kind: "image", path: "c.png", mime: "image/png", content: "Q0ND" }] },
+      { type: "assistant_delta", text: "ok" },
+      { type: "done" },
+    ];
+    expect(replayMessages(events)).toEqual([
+      { role: "user", parts: [{ kind: "text", text: "look" }, { kind: "text", text: IMAGE_WITHDRAWN }] },
+      { role: "assistant", parts: [{ kind: "text", text: "reading" }, { kind: "tool_call", callId: "c1", name: "read", args: { path: "b.png" } }] },
+      { role: "user", parts: [{ kind: "tool_result", callId: "c1", ok: true, output: `[image: b.png] — ${IMAGE_WITHDRAWN}` }] },
+      { role: "assistant", parts: [{ kind: "text", text: "described" }] },
+      { role: "user", parts: [{ kind: "text", text: "again" }, { kind: "image", mime: "image/png", base64: "Q0ND" }] },
+      { role: "assistant", parts: [{ kind: "text", text: "ok" }] },
     ]);
   });
 

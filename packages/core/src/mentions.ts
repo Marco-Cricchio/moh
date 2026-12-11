@@ -305,12 +305,17 @@ export async function assembleMentions(text: string, options: AssembleMentionsOp
         });
         continue;
       }
+      const inspected = inspectImage(buf);
+      if ("defect" in inspected) {
+        warnings.push({ path: mention.displayPath, reason: `${inspected.defect} — not attached` });
+        continue;
+      }
       attachments.push({
         kind: "image",
         path: mention.displayPath,
-        mime,
+        mime: inspected.mime,
         content: buf.toString("base64"),
-        ...imageDimensions(buf, mime),
+        ...imageDimensions(buf, inspected.mime),
       });
       continue;
     }
@@ -331,6 +336,56 @@ export async function assembleMentions(text: string, options: AssembleMentionsOp
     attachments.push({ kind: "file", path: mention.displayPath, mime, content: buf.toString("utf8"), truncated: false });
   }
   return { text, attachments, warnings };
+}
+
+/**
+ * #1789: the real format of image bytes and whether they are structurally
+ * complete — checked before an image becomes a typed part, because a
+ * provider that rejects one image rejects every later request that
+ * replays it. The format comes from the magic number, not the extension
+ * (a misnamed file is sent with its real media type). Completeness is
+ * structural and cheap: the PNG chunk walk reaches IEND, the JPEG segments
+ * reach a scan followed by EOI, the GIF ends with its trailer, the WebP
+ * RIFF size fits the bytes. Pixel data itself is not decoded.
+ */
+export function inspectImage(buf: Buffer): { mime: string } | { defect: string } {
+  const truncated = (format: string) => ({ defect: `image data is incomplete or corrupt (${format})` });
+  if (buf.subarray(0, 8).toString("latin1") === "\x89PNG\r\n\x1a\n") {
+    let off = 8;
+    while (off + 8 <= buf.length) {
+      const end = off + 12 + buf.readUInt32BE(off);
+      if (end > buf.length) break;
+      if (buf.subarray(off + 4, off + 8).toString("latin1") === "IEND") return { mime: "image/png" };
+      off = end;
+    }
+    return truncated("PNG");
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let off = 2;
+    while (off + 4 <= buf.length) {
+      if (buf[off] !== 0xff) break;
+      const marker = buf[off + 1]!;
+      if (marker === 0xff) { off++; continue; } // fill byte
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { off += 2; continue; } // standalone
+      const end = off + 2 + buf.readUInt16BE(off + 2);
+      if (end > buf.length) break;
+      // The entropy-coded data after the first scan header runs to EOI;
+      // an EXIF thumbnail's EOI sits before the scan, so it never counts.
+      if (marker === 0xda) return buf.lastIndexOf(Buffer.from([0xff, 0xd9])) >= end ? { mime: "image/jpeg" } : truncated("JPEG");
+      off = end;
+    }
+    return truncated("JPEG");
+  }
+  const head = buf.subarray(0, 6).toString("latin1");
+  if (head === "GIF87a" || head === "GIF89a") {
+    let last = buf.length - 1;
+    while (last > 6 && buf[last] === 0x00) last--; // zero padding after the trailer
+    return buf[last] === 0x3b ? { mime: "image/gif" } : truncated("GIF");
+  }
+  if (buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") {
+    return buf.readUInt32LE(4) + 8 <= buf.length ? { mime: "image/webp" } : truncated("WebP");
+  }
+  return { defect: "file is not a valid PNG, JPEG, WebP or GIF image" };
 }
 
 /** Cheap pixel dimensions from the format headers (best-effort; null when

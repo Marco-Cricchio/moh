@@ -588,6 +588,7 @@ const RESERVED_EVENT_NAMES: ReadonlySet<string> = new Set([
   "extension_failed",
   "extension_loaded",
   "fallback",
+  "images_dropped",
   "finish",
   "lane_created",
   "lane_transitioned",

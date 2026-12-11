@@ -26,12 +26,12 @@ import { resolveTurnConfirm, type BeforeTurnDispatch, type ExtensionRuntime } fr
 import { assembleMentions, renderMentionAttachment, type MentionAttachment } from "../mentions";
 import { EMPTY_REASONING_PARTS, foldReasoningParts, type ReasoningParts } from "../reasoning-parts";
 import { servingModelOf, selectedModelOf } from "../model-pair";
-import { normalizeProviderError } from "../provider-errors";
+import { isImageDataRejection, normalizeProviderError } from "../provider-errors";
 import { PRICING_SNAPSHOT } from "../pricing";
 import { newUlid } from "./ulid";
 import { z } from "zod";
 import type { ToolRunner } from "./tool-runner";
-import { endpointIdentity, ProviderError } from "../types";
+import { endpointIdentity, ProviderError, withdrawImages } from "../types";
 import type { AttemptTelemetry, EndpointIdentity, UsageProvenance } from "../types";
 import { quotaEventsFromProviderError, quotaRecoveryEvent, scopeKeyFor } from "../quota/telemetry";
 
@@ -883,7 +883,19 @@ export class AgentLoop {
           // state) and model_call audit before the error lands. Opaque
           // continuation is not checkpointed without a finalized message.
           const refusing = this.#refusingRef();
-          this.#flushFailedModelCall(normalizeProviderError(err));
+          const failure = normalizeProviderError(err);
+          this.#flushFailedModelCall(failure);
+          // #1789 (ADR-0085): a refusal over image data would fail every
+          // later call that replays the same history — withdraw the images
+          // visibly and retry. Once the context holds no image the refusal
+          // falls through to the terminal path below.
+          if (isImageDataRejection(failure)) {
+            const count = withdrawImages(this.#messages);
+            if (count > 0) {
+              this.#append({ type: "images_dropped", count, message: failure.message });
+              continue;
+            }
+          }
           // ADR-0059: consult the seam before anything terminal is logged —
           // a proposal that applies turns the failure into a retry (the
           // failed `model_call` and the switch chrome record it); a refusal

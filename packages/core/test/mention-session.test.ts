@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession } from "../src/index";
 import type { Message, Provider, StreamEvent } from "../src/types";
+import { pngBytes } from "./helpers.images";
 
 function captureProvider(): { users: Message[]; provider: Provider } {
   const users: Message[] = [];
@@ -115,14 +116,7 @@ describe("file mentions (#488)", () => {
 });
 
 describe("image mentions (#490, vision note 4)", () => {
-  function png(): Buffer {
-    const b = Buffer.alloc(40);
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
-    b.writeUInt32BE(10, 16);
-    b.writeUInt32BE(20, 20);
-    b[30] = 0x41;
-    return b;
-  }
+  const png = (): Buffer => pngBytes(10, 20);
 
   test("image-capable provider: the provider sees a typed image part; log carries base64", async () => {
     const dir = mkdtempSync(join(tmpdir(), "moh-image-session-"));
@@ -278,6 +272,134 @@ test("#1727 generic image request delivers pixels over HTTP to compat, including
     await server.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("provider image rejection (#1789)", () => {
+  const REFUSAL = "[truncated_image] An image's data is incomplete (truncated), in this message or an earlier one. Remove the image or send it again in full.";
+  const hasImage = (messages: Message[]) => messages.some((m) => m.parts.some((p) => p.kind === "image" || (p.kind === "tool_result" && p.image !== undefined)));
+
+  test("HTTP 400 over image data: images withdrawn visibly, call retried, later turns and replay stay clean", async () => {
+    const { aiSdkStreamFor } = await import("../src/providers/ai-sdk");
+    const { Endpoint } = await import("../src/route");
+    const { builtinTools } = await import("../src/builtin-tools");
+    const { replayMessages } = await import("../src/session-store");
+    const { IMAGE_WITHDRAWN } = await import("../src/types");
+    const dir = mkdtempSync(join(tmpdir(), "moh-image-refusal-"));
+    // A structurally complete PNG the provider still refuses (e.g. corrupt pixel data).
+    const base64 = pngBytes(2, 2).toString("base64");
+    writeFileSync(join(dir, "pixel.png"), Buffer.from(base64, "base64"));
+    const requests: any[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const body = await request.json();
+        requests.push(body);
+        if (JSON.stringify(body).includes("image_url")) {
+          return Response.json({ error: { message: REFUSAL, type: "invalid_request_error", code: "truncated_image" } }, { status: 400 });
+        }
+        const delta = requests.length === 1
+          ? { tool_calls: [{ index: 0, id: "view", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "pixel.png" }) } }] }
+          : { content: "done" };
+        return new Response(`data: ${JSON.stringify({ id: "reply", object: "chat.completion.chunk", created: 1, model: "default", choices: [{ index: 0, delta, finish_reason: requests.length === 1 ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      const provider: Provider = {
+        name: "compat/default",
+        stream: aiSdkStreamFor({ endpoint: new Endpoint({ name: "compat", kind: "openai", apiKey: "test" }), modelId: "default" }, "test", { baseUrl: `http://127.0.0.1:${server.port}/v1` }),
+      };
+      const session = createSession({
+        provider, cwd: dir, tools: builtinTools(),
+        endpoints: [{ name: "compat", type: "openai-compat", capabilities: { multimodal: true } }],
+      });
+      expect((await session.send("Analyze all images in this folder")).status).toBe("done");
+      // read → refused (image in context) → retried without it.
+      expect(requests).toHaveLength(3);
+      expect(JSON.stringify(requests[1])).toContain("image_url");
+      expect(JSON.stringify(requests[2])).not.toContain("image_url");
+      expect(requests[2].messages.find((m: any) => m.tool_call_id === "view").content).toBe(`[image: pixel.png] — ${IMAGE_WITHDRAWN}`);
+
+      const history = session.history();
+      const dropped = history.findIndex((e) => e.type === "images_dropped");
+      expect(history[dropped]).toMatchObject({ type: "images_dropped", count: 1 });
+      expect((history[dropped] as { message: string }).message).toContain("truncated_image");
+      expect(history.slice(0, dropped).some((e) => e.type === "model_call" && e.failed === true)).toBe(true);
+      expect(history.some((e) => e.type === "error")).toBe(false);
+      // Principle 2: the log keeps the bytes; only the projection withdraws them.
+      expect(history.some((e) => e.type === "tool_result" && e.image?.base64 === base64)).toBe(true);
+
+      // The user's next prompt goes through: nothing re-sends the image.
+      expect((await session.send("forget it, let's do something else")).status).toBe("done");
+      expect(requests).toHaveLength(4);
+      expect(JSON.stringify(requests[3])).not.toContain("image_url");
+
+      // Resume/fork never re-send the image either (the withdrawal itself
+      // is pinned event by event in session-store.test.ts).
+      expect(hasImage(replayMessages(session.history()))).toBe(false);
+    } finally {
+      await server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an @image mention is withdrawn the same way; an image read after the withdrawal stays", async () => {
+    const { ProviderError, IMAGE_WITHDRAWN } = await import("../src/types");
+    const { replayMessages } = await import("../src/session-store");
+    const dir = mkdtempSync(join(tmpdir(), "moh-image-refusal-mention-"));
+    try {
+      writeFileSync(join(dir, "pic.png"), pngBytes(3, 3));
+      let refuse = true;
+      const requests: Message[][] = [];
+      const provider: Provider = {
+        name: "capture",
+        async *stream(messages) {
+          requests.push(structuredClone(messages));
+          if (refuse && hasImage(messages)) { refuse = false; throw new ProviderError("invalid_request", REFUSAL); }
+          yield { type: "text_delta", text: "ok" };
+          yield { type: "finish", reason: "stop" };
+        },
+      };
+      const session = createSession({ provider, cwd: dir, images: { imageCapable: () => true } });
+      expect((await session.send("what is @pic.png")).status).toBe("done");
+      expect(requests).toHaveLength(2);
+      expect(hasImage(requests[1]!)).toBe(false);
+      expect(requests[1]!.flatMap((m) => m.parts)).toContainEqual({ kind: "text", text: IMAGE_WITHDRAWN });
+      // A later, valid image is new context: it rides the next request.
+      expect((await session.send("and now @pic.png")).status).toBe("done");
+      expect(requests[2]!.flatMap((m) => m.parts).filter((p) => p.kind === "image")).toHaveLength(1);
+      expect(replayMessages(session.history()).flatMap((m) => m.parts).filter((p) => p.kind === "image")).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("no withdrawal without images, nor for refusals that do not name images", async () => {
+    const { ProviderError } = await import("../src/types");
+    const dir = mkdtempSync(join(tmpdir(), "moh-image-refusal-none-"));
+    try {
+      writeFileSync(join(dir, "pic.png"), pngBytes());
+      let message = REFUSAL;
+      let calls = 0;
+      const provider: Provider = {
+        name: "capture",
+        async *stream() {
+          calls += 1;
+          throw new ProviderError("invalid_request", message);
+        },
+      };
+      const session = createSession({ provider, cwd: dir, images: { imageCapable: () => true } });
+      // An image refusal with no image in context ends the turn (no retry loop).
+      expect((await session.send("hello")).status).toBe("error");
+      expect(calls).toBe(1);
+      // A refusal that does not blame images keeps the images and ends the turn.
+      message = "Tool result is missing";
+      expect((await session.send("what is @pic.png")).status).toBe("error");
+      expect(calls).toBe(2);
+      expect(session.history().some((e) => e.type === "images_dropped")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("image declarations follow serving model changes and endpoint fallbacks", async () => {
